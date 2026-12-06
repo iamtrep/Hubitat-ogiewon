@@ -158,6 +158,8 @@ import java.util.regex.Pattern
 // Pushover refuses the whole message (HTTP 400) when url or url_title is longer than this
 @Field static final int MAX_URL_LENGTH = 512
 @Field static final int MAX_URL_TITLE_LENGTH = 100
+@Field static final int MAX_MESSAGE_LENGTH = 1024
+@Field static final String URL_LEFT_OUT_NOTE = "(link left out: longer than 512 characters)"
 @Field static final int DEFAULT_CACHE_TIMEOUT_MS = 30000
 // Consecutive emergency-ack poll errors tolerated before giving up (10 * >=30s floor ~= 5 min)
 @Field static final int MAX_EMERGENCY_POLL_ERRORS = 10
@@ -572,9 +574,24 @@ def deviceNotification(message) {
         if (logEnable) log.debug "Testing mode is ON. Message and any HTML tags will be sent in plain text."
     }
 
-    // A cut URL would point somewhere else, so an over-long one is left out; a title can be shortened
+    // Pushover refuses a url over 512 characters, and a cut URL would point somewhere else: the link
+    // goes into the message when it fits, otherwise a note says it was left out
     if (url && url.length() > MAX_URL_LENGTH) {
-        log.warn "deviceNotification() - URL longer than ${MAX_URL_LENGTH} characters ignored"
+        String link
+        if (html == "1") {
+            String linkText = urlTitle ?: url
+            link = """<br><a href="${url.replace('"', '%22')}">${linkText.replace('<', '&lt;').replace('>', '&gt;')}</a>"""
+        } else {
+            link = "\n" + (urlTitle ? "${urlTitle}: " : "") + url
+        }
+        if (message.length() + link.length() <= MAX_MESSAGE_LENGTH) {
+            message = message + link
+            log.warn "deviceNotification() - URL longer than ${MAX_URL_LENGTH} characters moved into the message"
+        } else {
+            String note = (html == "1" ? "<br>" : "\n") + URL_LEFT_OUT_NOTE
+            message = message.take(MAX_MESSAGE_LENGTH - note.length()) + note
+            log.warn "deviceNotification() - URL longer than ${MAX_URL_LENGTH} characters left out: it does not fit in the message"
+        }
         url = null
         urlTitle = null
     }
