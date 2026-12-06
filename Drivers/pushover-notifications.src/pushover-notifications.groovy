@@ -265,7 +265,7 @@ def getDeviceOptions(){
         }
         catch (Exception e) {
             // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
-            log.error "getDeviceOptions() - Could not reach Pushover: ${e.message}"
+            log.error "getDeviceOptions() - PushOver Server unreachable: ${e.message}"
         }
     }
     else {
@@ -325,7 +325,7 @@ def getSoundOptions() {
         }
         catch (Exception e) {
             // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
-            log.error "getSoundOptions() - Could not reach Pushover: ${e.message}"
+            log.error "getSoundOptions() - PushOver Server unreachable: ${e.message}"
         }
     }
     else {
@@ -715,7 +715,7 @@ def deviceNotification(message) {
         }
         catch (Exception e) {
             // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
-            log.error "deviceNotification() - Could not reach Pushover: ${e.message}"
+            log.error "deviceNotification() - PushOver Server unreachable: ${e.message}"
         }
     }
     else {
@@ -755,7 +755,7 @@ def getMsgLimits() {
         }
         catch (Exception e) {
             // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
-            log.error "getMsgLimits() - Could not reach Pushover: ${e.message}"
+            log.error "getMsgLimits() - PushOver Server unreachable: ${e.message}"
         }
     }
     else {
@@ -895,6 +895,6 @@ def cancelEmergencyMessage() {
     }
     catch (Exception e) {
         // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
-        log.error "cancelEmergencyMessage() - Could not reach Pushover: ${e.message}"
+        log.error "cancelEmergencyMessage() - PushOver Server unreachable: ${e.message}"
     }
 }
