@@ -155,6 +155,9 @@ import java.util.regex.Pattern
 // Constants
 @Field static final int MIN_RETRY_SECONDS = 30
 @Field static final int MAX_EXPIRE_SECONDS = 10800
+// Pushover refuses the whole message (HTTP 400) when url or url_title is longer than this
+@Field static final int MAX_URL_LENGTH = 512
+@Field static final int MAX_URL_TITLE_LENGTH = 100
 @Field static final int DEFAULT_CACHE_TIMEOUT_MS = 30000
 // Consecutive emergency-ack poll errors tolerated before giving up (10 * >=30s floor ~= 5 min)
 @Field static final int MAX_EMERGENCY_POLL_ERRORS = 10
@@ -567,6 +570,17 @@ def deviceNotification(message) {
     if (testingEnable) {
         html = "0"
         if (logEnable) log.debug "Testing mode is ON. Message and any HTML tags will be sent in plain text."
+    }
+
+    // A cut URL would point somewhere else, so an over-long one is left out; a title can be shortened
+    if (url && url.length() > MAX_URL_LENGTH) {
+        log.warn "deviceNotification() - URL longer than ${MAX_URL_LENGTH} characters ignored"
+        url = null
+        urlTitle = null
+    }
+    if (urlTitle && urlTitle.length() > MAX_URL_TITLE_LENGTH) {
+        log.warn "deviceNotification() - URL title shortened to ${MAX_URL_TITLE_LENGTH} characters"
+        urlTitle = urlTitle.substring(0, MAX_URL_TITLE_LENGTH)
     }
 
     // OPTIMIZATION: Use StringBuilder for HTTP body construction
