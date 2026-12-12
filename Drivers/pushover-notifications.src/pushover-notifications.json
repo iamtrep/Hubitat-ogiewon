@@ -1,11 +1,11 @@
 {
     "packageName": "Pushover",
     "author": "Dan Ogorchock",
-    "version": "1.0.20261211",
+    "version": "1.0.20261212",
     "category": "Notifications",
     "minimumHEVersion": "2.4.4.133",
-    "dateReleased": "2026-12-11",
-    "releaseNotes": "1.0.20261211 2026-12-11 Network errors and non-image attachments no longer lose the message, formatting-code and over-long URL fixes, and the message limit attributes update on every send.",
+    "dateReleased": "2026-12-12",
+    "releaseNotes": "1.0.20261212 2026-12-12 Monthly quota awareness: a quotaStatus attribute, an optional warning level and High/Emergency reserve, and sends held until the monthly reset after the quota is used up.",
     "communityLink": "https://community.hubitat.com/t/pushover-notifications-driver-slightly-enhanced/1067?u=ogiewon",
     "drivers": [
         {
