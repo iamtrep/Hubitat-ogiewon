@@ -167,6 +167,8 @@ import java.util.regex.Pattern
 @Field static final int DEFAULT_CACHE_TIMEOUT_MS = 30000
 // Consecutive emergency-ack poll errors tolerated before giving up (10 * >=30s floor ~= 5 min)
 @Field static final int MAX_EMERGENCY_POLL_ERRORS = 10
+// Pushover resets every account's quota at 00:00 Central Time on the 1st of each month
+@Field static final String QUOTA_RESET_ZONE = "America/Chicago"
 
 def logsOff(){
     log.warn "debug logging disabled..."
@@ -435,6 +437,9 @@ def deviceNotification(message) {
     	priority = customPriority
     	if (logEnable) log.debug "Pushover processed priority (${priority}): ${message}"
     }
+
+    // After a 429 (monthly quota used up), nothing is sent until the reset
+    if (quotaHeld()) return
 
     // HTML processing - OPTIMIZATION: Chained replace operations
     if(message.contains("[HTML]")){
@@ -768,6 +773,9 @@ def deviceNotification(message) {
             updateLimits(e.response?.headers)
             log.error "deviceNotification() - PushOver Server Returned: ${e.message}"
             log.error "deviceNotification() - Response body: ${e.response?.data?.errors}"
+            // Pushover documents a 429 only as the account's quota used up, and asks clients not
+            // to repeat a 4xx: hold every send until the reset
+            if (e.statusCode == 429) holdForQuota()
         }
         catch (Exception e) {
             // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
@@ -801,6 +809,39 @@ private void setLimits(limit, remaining, reset) {
     sendEvent(name:"messagesRemaining", value: "${remaining}")
     sendEvent(name:"limitReset", value: "${reset}")
     sendEvent(name:"limitResetDate", value: new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(((long) reset) * 1000)))
+    state.quotaReset = reset as Long
+    // Messages left (getMsgLimits after a plan change, say) lift a hold
+    if ((remaining as long) > 0) state.remove("quotaHoldUntil")
+}
+
+// Whether sends are held after a 429; the first held-back message of a hold logs a warning
+private boolean quotaHeld() {
+    Long until = state.quotaHoldUntil as Long
+    if (until == null) return false
+    if (now() >= until) {
+        state.remove("quotaHoldUntil")
+        return false
+    }
+    if (logEnable) log.debug "deviceNotification() - Message not sent: the monthly quota is used up"
+    return true
+}
+
+// Holds sends until the reset in the last limit headers, else the next 1st at 00:00 Central Time
+private void holdForQuota() {
+    Long reset = state.quotaReset as Long
+    long until = (reset != null && reset * 1000 > now()) ? reset * 1000 : nextQuotaReset()
+    state.quotaHoldUntil = until
+    log.warn "deviceNotification() - Pushover answered 429 (monthly quota used up); nothing is sent until " +
+             new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(until)) + ", or until getMsgLimits shows messages left"
+}
+
+private long nextQuotaReset() {
+    Calendar c = Calendar.getInstance(TimeZone.getTimeZone(QUOTA_RESET_ZONE))
+    c.setTimeInMillis(now())
+    c.set(Calendar.DAY_OF_MONTH, 1)
+    c.set(Calendar.HOUR_OF_DAY, 0); c.set(Calendar.MINUTE, 0); c.set(Calendar.SECOND, 0); c.set(Calendar.MILLISECOND, 0)
+    c.add(Calendar.MONTH, 1)
+    return c.getTimeInMillis()
 }
 
 def getMsgLimits() {
