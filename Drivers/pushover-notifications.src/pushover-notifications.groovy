@@ -105,12 +105,16 @@ metadata {
         attribute "limitReset","Number"
         attribute "limitResetDate","String"
         attribute "limitLastUpdated","String"
+        attribute "quotaStatus","String"
+        attribute "messagesDropped","Number"
     }
 
     preferences {
         input name: "apiKey", type: "text", title: "API Key:", description: "Pushover API Key", required: true
         input name: "userKey", type: "text", title: "User Key:", description: "Pushover User Key", required: true
         input name: "cacheRefreshInterval", type: "number", title: "Set cache refresh interval (seconds)", description: "Must be high enough to avoid throttling by Pushover API server", required: true, range: "30..10800", defaultValue: 30
+        input name: "quotaWarnAt", type: "number", title: "Warn when the monthly messages remaining drop below (0 = never)", description: "Every app and device on your Pushover account shares the same monthly quota", range: "0..1000000", defaultValue: 1000
+        input name: "quotaReserve", type: "number", title: "Keep the last messages of the month for High and Emergency priority (0 = off)", description: "At or below this many messages remaining, Lowest, Low and Normal priority messages are not sent", range: "0..1000000", defaultValue: 0
        	if (keyFormatIsValid()) {
             def deviceOptions = getCachedDeviceOptions()
             if (deviceOptions) {
@@ -167,6 +171,9 @@ import java.util.regex.Pattern
 @Field static final int DEFAULT_CACHE_TIMEOUT_MS = 30000
 // Consecutive emergency-ack poll errors tolerated before giving up (10 * >=30s floor ~= 5 min)
 @Field static final int MAX_EMERGENCY_POLL_ERRORS = 10
+@Field static final int DEFAULT_QUOTA_WARN_AT = 1000
+// Pushover resets every account's quota at 00:00 Central Time on the 1st of each month
+@Field static final String QUOTA_RESET_ZONE = "America/Chicago"
 
 def logsOff(){
     log.warn "debug logging disabled..."
@@ -179,6 +186,7 @@ def installed() {
 
 def updated() {
     initialize()
+    updateQuotaStatus()
 
     if (logEnable) {
         log.info "Enabling Debug Logging for 30 minutes"
@@ -435,6 +443,9 @@ def deviceNotification(message) {
     	priority = customPriority
     	if (logEnable) log.debug "Pushover processed priority (${priority}): ${message}"
     }
+
+    // Monthly quota: held back after the quota is used up, below the reserve, or after a 429
+    if (!quotaAllows(priority)) return
 
     // HTML processing - OPTIMIZATION: Chained replace operations
     if(message.contains("[HTML]")){
@@ -768,6 +779,10 @@ def deviceNotification(message) {
             updateLimits(e.response?.headers)
             log.error "deviceNotification() - PushOver Server Returned: ${e.message}"
             log.error "deviceNotification() - Response body: ${e.response?.data?.errors}"
+            // Pushover documents a 429 only as the account's quota used up, and asks clients not
+            // to repeat a 4xx: hold every send until the reset, also when the reply lacks the
+            // limit headers (setLimits has already held them when it carried them)
+            if (e.statusCode == 429 && state.quotaHoldReason != "quota") holdForQuota()
         }
         catch (Exception e) {
             // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
@@ -801,6 +816,122 @@ private void setLimits(limit, remaining, reset) {
     sendEvent(name:"messagesRemaining", value: "${remaining}")
     sendEvent(name:"limitReset", value: "${reset}")
     sendEvent(name:"limitResetDate", value: new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(((long) reset) * 1000)))
+
+    Long previousReset = state.quotaReset as Long
+    state.quotaLimit = limit as Long
+    state.quotaRemaining = remaining as Long
+    state.quotaReset = reset as Long
+    if (previousReset != null && (reset as long) > previousReset && state.messagesDropped) {
+        // A new month: the count of messages held back starts again
+        state.messagesDropped = 0
+        sendEvent(name:"messagesDropped", value: 0)
+    }
+    if ((remaining as long) <= 0) {
+        // Every further send would be refused until the reset, and repeated refusals get the
+        // hub's public IP blocked for a while, which stops every other sender behind it
+        state.quotaHoldUntil = ((reset as long) * 1000)
+        state.quotaHoldReason = "quota"
+    } else if (state.quotaHoldReason == "quota") {
+        // More messages than when the hold started (getMsgLimits after a quota change)
+        state.remove("quotaHoldUntil")
+        state.remove("quotaHoldReason")
+    }
+    updateQuotaStatus()
+}
+
+// ---- Monthly quota ----------------------------------------------------------------------
+// Pushover's quota is per account: every app and device on it spends from the same monthly
+// count. The driver keeps no count of its own, which would miss the other senders: it reads the
+// account's figures from the X-Limit-App-* headers of each reply, and from getMsgLimits.
+
+private long quotaSetting(value, long dflt) {
+    return value == null || value.toString().trim() == "" ? dflt : Math.max(0L, (value as BigDecimal).longValue())
+}
+
+private boolean reserveApplies(priority) {
+    long reserve = quotaSetting(quotaReserve, 0)
+    Long remaining = state.quotaRemaining as Long
+    int prio = (priority ?: "0").toString().toInteger()
+    return reserve > 0 && remaining != null && remaining <= reserve && prio < 1
+}
+
+// Whether a message of this priority goes out now; when not, it is counted and logged
+private boolean quotaAllows(priority) {
+    Long holdUntil = state.quotaHoldUntil as Long
+    if (holdUntil != null && now() >= holdUntil) {
+        state.remove("quotaHoldUntil")
+        state.remove("quotaHoldReason")
+        holdUntil = null
+        updateQuotaStatus()
+    }
+    String reason = null
+    if (holdUntil != null) {
+        String until = new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(holdUntil))
+        reason = "the monthly quota is used up until ${until}"
+    } else if (reserveApplies(priority)) {
+        reason = "${state.quotaRemaining} messages left this month, within the ${quotaSetting(quotaReserve, 0)} kept for High and Emergency priority"
+    }
+    if (reason == null) return true
+
+    long dropped = ((state.messagesDropped ?: 0) as long) + 1
+    state.messagesDropped = dropped
+    sendEvent(name:"messagesDropped", value: dropped)
+    if (!state.quotaDropWarned) {
+        // One warning per episode: a storm of held-back messages would otherwise flood the log
+        log.warn "deviceNotification() - Message not sent: ${reason}. Further ones are counted in messagesDropped"
+        state.quotaDropWarned = true
+    } else if (logEnable) {
+        log.debug "deviceNotification() - Message not sent: ${reason}"
+    }
+    return false
+}
+
+// A 429 whose reply did not show the quota used up: held until the reset in the headers when they
+// came and lie in the future, else until the next 1st of the month at 00:00 Central Time.
+// getMsgLimits showing messages left lifts the hold (setLimits).
+private void holdForQuota() {
+    Long reset = state.quotaReset as Long
+    long until = (reset != null && reset * 1000 > now()) ? reset * 1000 : nextQuotaReset()
+    state.quotaHoldUntil = until
+    state.quotaHoldReason = "quota"
+    log.warn "deviceNotification() - Pushover answered 429 (monthly quota used up); sends are held until " +
+             new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(until)) + ", or until getMsgLimits shows messages left"
+    updateQuotaStatus()
+}
+
+// The next 1st of the month at 00:00 Central Time, in epoch ms
+private long nextQuotaReset() {
+    Calendar c = Calendar.getInstance(TimeZone.getTimeZone(QUOTA_RESET_ZONE))
+    c.setTimeInMillis(now())
+    c.set(Calendar.DAY_OF_MONTH, 1)
+    c.set(Calendar.HOUR_OF_DAY, 0)
+    c.set(Calendar.MINUTE, 0)
+    c.set(Calendar.SECOND, 0)
+    c.set(Calendar.MILLISECOND, 0)
+    c.add(Calendar.MONTH, 1)
+    return c.getTimeInMillis()
+}
+
+// quotaStatus: ok, low (below the warning level), reserve (only High and Emergency go out) or
+// blocked (nothing goes out until the quota resets)
+private void updateQuotaStatus() {
+    Long remaining = state.quotaRemaining as Long
+    long warnAt = quotaSetting(quotaWarnAt, DEFAULT_QUOTA_WARN_AT)
+    long reserve = quotaSetting(quotaReserve, 0)
+    String status = "ok"
+    if (state.quotaHoldUntil != null) status = "blocked"
+    else if (remaining != null && reserve > 0 && remaining <= reserve) status = "reserve"
+    else if (remaining != null && warnAt > 0 && remaining < warnAt) status = "low"
+
+    if (status == "ok" || status == "low") state.remove("quotaDropWarned")
+    boolean quotaLow = status == "low" || status == "reserve" || state.quotaHoldReason == "quota"
+    if (quotaLow && remaining != null && state.quotaWarnedFor != state.quotaReset) {
+        // Once a month, the first time the count is low
+        state.quotaWarnedFor = state.quotaReset
+        String reset = state.quotaReset != null ? new SimpleDateFormat(LIMIT_DATE_FORMAT).format(new Date(((long) state.quotaReset) * 1000)) : "the reset"
+        log.warn "Pushover monthly quota: ${Math.max(remaining, 0L)} of ${state.quotaLimit} messages left until ${reset}"
+    }
+    sendEvent(name:"quotaStatus", value: status)
 }
 
 def getMsgLimits() {
