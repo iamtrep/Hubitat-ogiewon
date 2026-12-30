@@ -81,6 +81,7 @@
 */
 
 import java.text.SimpleDateFormat
+import java.util.concurrent.ConcurrentHashMap
 import groovyx.net.http.HttpResponseException
 import groovy.transform.Field
 
@@ -111,8 +112,15 @@ metadata {
     }
 
     preferences {
-        input name: "apiKey", type: "text", title: "API Key:", description: "Pushover API Key", required: true
-        input name: "userKey", type: "text", title: "User Key:", description: "Pushover User Key", required: true
+        if (encryptKeys) {
+            // The keys are stored encrypted and these fields cleared on Save; a blank field keeps the stored key
+            input name: "apiKey", type: "password", title: "API Key:" + storedKeyHint("apiKey"), description: "Pushover API Key", required: !state.apiKeyEnc
+            input name: "userKey", type: "password", title: "User Key:" + storedKeyHint("userKey"), description: "Pushover User Key", required: !state.userKeyEnc
+        } else {
+            input name: "apiKey", type: "text", title: "API Key:", description: "Pushover API Key", required: true
+            input name: "userKey", type: "text", title: "User Key:", description: "Pushover User Key", required: true
+        }
+        input name: "encryptKeys", type: "bool", title: "Store the API and User keys encrypted", description: "The keys no longer show on this page or in the device data. Turn this off and Save before switching this device to another driver, such as the built-in Pushover driver, or before making the backup for a move to a new hub. Otherwise both keys must be entered again.", defaultValue: false
         input name: "cacheRefreshInterval", type: "number", title: "Set cache refresh interval (seconds)", description: "Must be high enough to avoid throttling by Pushover API server", required: true, range: "30..10800", defaultValue: 30
         input name: "quotaWarnAt", type: "number", title: "Warn when the monthly messages remaining drop below (0 = never)", description: "Every app and device on your Pushover account shares the same monthly quota", range: "0..1000000", defaultValue: 1000
         input name: "quotaReserve", type: "number", title: "Keep the last messages of the month for High and Emergency priority (0 = off)", description: "At or below this many messages remaining, Lowest, Low and Normal priority messages are not sent", range: "0..1000000", defaultValue: 0
@@ -186,6 +194,8 @@ def installed() {
 }
 
 def updated() {
+    if (encryptKeys) encryptTypedKeys()
+    else if (state.apiKeyEnc || state.userKeyEnc) restorePlainKeys()
     initialize()
     updateQuotaStatus()
 
@@ -229,6 +239,8 @@ private boolean keyFormatIsValid() {
 
 // Check if keys have changed and handle invalidation of all caches if they have
 private boolean checkAndHandleKeyChanges() {
+    // Encrypted keys change only on Save, which clears the caches (encryptTypedKeys)
+    if (encryptKeys) return false
     if (atomicState.lastApiKey != apiKey || atomicState.lastUserKey != userKey) {
         if (logEnable) log.debug "API keys have changed, invalidating all caches"
 
@@ -1099,4 +1111,84 @@ def cancelEmergencyMessage() {
         // Network failure (timeout, DNS, refused or dropped connection): no HTTP status.
         log.error "cancelEmergencyMessage() - PushOver Server unreachable: ${e.message}"
     }
+}
+
+// ---- Encrypted keys (encryptKeys on) ------------------------------------------------------
+// The keys are kept only encrypted in state (hub key, encrypt()), so neither the device page,
+// /device/fullJson, a backup read on another machine nor a screenshot shows them. With encryptKeys
+// off, only the getters below run, and restorePlainKeys once, on the Save that turns it off.
+
+// The rest of the driver names the keys as bare settings, apiKey and userKey. With no setting of that
+// name, the hub calls these getters, so that code needs no change to work with encrypted keys
+String getApiKey() { return pushoverKey("apiKey") }
+String getUserKey() { return pushoverKey("userKey") }
+
+private String pushoverKey(String name) {
+    return encryptKeys ? encryptedKey(name) : settings?."${name}"
+}
+
+// The keys in clear by "<device id>:<setting name>", as [ciphertext, plaintext]: decrypt() costs
+// about 350 ms on a C-8 Pro and 830 ms on a C-7, and a send or a device page render needs both keys
+@Field static final ConcurrentHashMap<String, List<String>> KEY_CACHE = new ConcurrentHashMap<>()
+@Field static final List<String> KEY_SETTINGS = ["apiKey", "userKey"]
+
+// A key in its plain setting (set by another app or driver, not yet saved here) wins over the stored one
+private String encryptedKey(String name) {
+    String typed = settings?."${name}"?.toString()?.trim()
+    if (typed) return typed
+    String cipher = state."${name}Enc"
+    if (!cipher) return null
+    String cacheKey = "${device.id}:${name}".toString()
+    List<String> hit = KEY_CACHE.get(cacheKey)
+    if (hit != null && hit[0] == cipher) return hit[1]
+    String plain = decrypt(cipher)
+    if (!plain) {
+        // null: encrypted by another hub, whose key this one lacks (a backup restored onto new hardware)
+        log.error "The stored Pushover ${name == 'apiKey' ? 'API' : 'User'} Key cannot be decrypted on this hub (restored from another hub?): enter it again on the device page"
+        return null
+    }
+    KEY_CACHE.put(cacheKey, [cipher, plain])
+    return plain
+}
+
+// On Save with encryptKeys on: moves typed keys into state, encrypted, and clears their settings
+private void encryptTypedKeys() {
+    KEY_SETTINGS.each { String name ->
+        String typed = settings?."${name}"?.toString()?.trim()
+        if (typed) {
+            String cipher = encrypt(typed)
+            state."${name}Enc" = cipher
+            state."${name}Hint" = typed.length() > 4 ? typed.substring(typed.length() - 4) : ""
+            KEY_CACHE.put("${device.id}:${name}".toString(), [cipher, typed])
+        }
+        // Also when blank: an empty setting would be read in place of the getter
+        device.removeSetting(name)
+    }
+    // The copies in clear kept while encryptKeys was off, and the lists fetched with the earlier
+    // keys. Through state: in a driver, atomicState writes made after it is used are lost
+    ["lastApiKey", "lastUserKey", "cachedDeviceOptions", "cachedSoundOptions"].each { String k -> state.remove(k) }
+}
+
+// On the Save that turns encryptKeys off: writes the keys back to their settings, where other
+// Pushover drivers read them, and drops the encrypted copies. A key typed in the same Save wins
+private void restorePlainKeys() {
+    KEY_SETTINGS.each { String name ->
+        String typed = settings?."${name}"?.toString()?.trim()
+        String plain = typed ?: encryptedKey(name)
+        if (plain && !typed) device.updateSetting(name, [value: plain, type: "text"])
+        state.remove("${name}Enc".toString())
+        state.remove("${name}Hint".toString())
+        KEY_CACHE.remove("${device.id}:${name}".toString())
+    }
+}
+
+// "(stored: ••••abcd)" after a field's title once a key is stored: the last 4 characters let the
+// key be matched against pushover.net without showing it
+private String storedKeyHint(String name) {
+    if (!state."${name}Enc") return ""
+    return " (stored: ••••${state."${name}Hint" ?: ''}; enter a new one to replace it)"
+}
+
+def uninstalled() {
+    KEY_SETTINGS.each { KEY_CACHE.remove("${device.id}:${it}".toString()) }
 }
