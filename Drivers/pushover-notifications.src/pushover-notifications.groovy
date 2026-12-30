@@ -88,7 +88,7 @@ import groovy.transform.Field
 def version() {return "v1.0.20261212"}
 
 metadata {
-    definition (name: "Pushover", namespace: "ogiewon", author: "Dan Ogorchock", importUrl: "https://raw.githubusercontent.com/ogiewon/Hubitat/master/Drivers/pushover-notifications.src/pushover-notifications.groovy", singleThreaded:true) {
+    definition (name: "Pushover", namespace: "ogiewon", author: "Dan Ogorchock", importUrl: "https://raw.githubusercontent.com/iamtrep/Hubitat-ogiewon/pushover-fork/Drivers/pushover-notifications.src/pushover-notifications.groovy", singleThreaded:true) {
         capability "Notification"
         capability "Actuator"
         capability "Speech Synthesis"
